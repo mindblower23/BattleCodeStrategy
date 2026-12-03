@@ -1,172 +1,383 @@
-import type { Action, StrategyState } from './battle-code';
+import type { Action, Headquarters, StrategyState, Tank, Tile } from './battle-code';
+
+// Headings: 0 = north, 1 = east, 2 = south, 3 = west.
+const DX = [0, 1, 0, -1];
+const DY = [-1, 0, 1, 0];
+
+/**
+ * `turn` takes an absolute direction, so a 180° turn should take one action.
+ * If the server ever rejects that, set this to false: the planner then only turns by 90°.
+ */
+const ALLOW_REVERSE_TURN = true;
+
+// Danger a cell carries for every enemy that can shoot into it.
+const DANGER_FACING = 4; // the enemy already faces the cell and can fire this turn
+const DANGER_ONE_TURN = 1.5; // the enemy needs one turn first
+const DANGER_TWO_TURNS = 0.5; // only when reverse turns are not allowed
+
+// Target preferences (lower = better).
+const BASE_TARGET_SCORE = 0; // an exposed HQ falls to one hit, a tank needs three
+const BRICK_SHOT_COST = 1.2; // extra shot per brick in front of an HQ
+const PATIENCE_TICKS = 120; // early on, leave healthy tanks to the others
+
+// Action codes used by the planner.
+const ACT_MOVE = 4;
+const ACT_SHOOT = 5;
 
 export function strategy(state: StrategyState): Action {
-  const { self, enemies, enemyBases, width, height, map } = state;
-  const liveEnemies = enemies.filter((tank) => tank.alive && tank.id !== self.id);
-  const liveBases = enemyBases.filter((base) => base.active && base.hp > 0);
+  try {
+    return decide(state);
+  } catch {
+    return emergency(state);
+  }
+}
 
-  const dx = [0, 1, 0, -1];
-  const dy = [-1, 0, 1, 0];
+/** Simple, safe fallback in case the main logic ever throws. */
+function emergency(state: StrategyState): Action {
+  const shot = state.sensors.shot;
+  if (shot.kind === 'tank') return { type: 'shoot' };
+  if (shot.kind === 'base' && shot.id !== state.base?.id) return { type: 'shoot' };
+  if (state.sensors.ahead.canMove) return { type: 'move' };
+  return { type: 'turn', direction: state.directions[(state.self.dir + 1) % 4] };
+}
+
+function decide(state: StrategyState): Action {
+  const { self, width, height, map, tick } = state;
   const directions = state.directions;
+  const memory = state.memory;
+  const ownBase: Headquarters | undefined = state.base ?? undefined;
 
-  // Find opponents whose current facing gives them an unobstructed shot at a cell.
-  const incomingThreatsAt = (x: number, y: number): Map<number, number> => {
-    const threats = new Map<number, number>();
-    for (const tank of liveEnemies) {
-      const stepX = dx[tank.dir];
-      const stepY = dy[tank.dir];
-      const distance = stepX !== 0
-        ? (y === tank.y && (x - tank.x) * stepX > 0 ? Math.abs(x - tank.x) : 0)
-        : (x === tank.x && (y - tank.y) * stepY > 0 ? Math.abs(y - tank.y) : 0);
-      if (distance === 0) continue;
-
-      let blocked = false;
-      for (let step = 1; step < distance; step++) {
-        const rayX = tank.x + stepX * step;
-        const rayY = tank.y + stepY * step;
-        const tile = map[rayY]?.[rayX];
-        if (tile === 'brick' || tile === 'steel' || tile === 'base') {
-          blocked = true;
-          break;
-        }
-        if (liveEnemies.some((other) => other.id !== tank.id && other.x === rayX && other.y === rayY) ||
-            state.players.some((other) => other.alive && other.id !== tank.id && other.id !== self.id &&
-              other.x === rayX && other.y === rayY)) {
-          blocked = true;
-          break;
-        }
-      }
-      if (!blocked) threats.set(tank.id, 1 / distance);
-    }
-    return threats;
-  };
-
-  const currentThreats = incomingThreatsAt(self.x, self.y);
-  const currentRisk = [...currentThreats.values()].reduce((sum, risk) => sum + risk, 0);
-  const shotTank = state.sensors.shot.kind === 'tank'
-    ? liveEnemies.find((tank) => tank.id === state.sensors.shot.id)
-    : undefined;
-
-  // If a lethal countershot cannot end the threat, step out of incoming fire first.
-  const countershotEliminatesThreat = shotTank !== undefined && shotTank.hp <= 1 &&
-    currentThreats.has(shotTank.id);
-  const aheadCell = state.sensors.ahead;
-  const aheadRisk = aheadCell.canMove
-    ? [...incomingThreatsAt(aheadCell.x, aheadCell.y).values()].reduce((sum, risk) => sum + risk, 0)
-    : currentRisk;
-  if (currentRisk > 0 && !countershotEliminatesThreat && aheadRisk < currentRisk) {
-    return { type: 'move' };
-  }
-
-  // Take a guaranteed shot now; each tank needs three hits, so keep pressure on.
-  if (
-    state.sensors.shot.kind === 'tank' ||
-    (state.sensors.shot.kind === 'base' &&
-      liveBases.some((base) => base.id === state.sensors.shot.id))
-  ) {
-    return { type: 'shoot' };
-  }
+  const enemies = state.enemies.filter((tank) => tank.alive && tank.id !== self.id);
+  const others = state.players.filter((tank) => tank.alive && tank.id !== self.id);
+  for (const tank of enemies) if (!others.some((o) => o.id === tank.id)) others.push(tank);
+  const enemyBases = state.enemyBases.filter(
+    (base) => base.active && base.hp > 0 && (!ownBase || base.id !== ownBase.id),
+  );
 
   const cellCount = width * height;
-  const stateCount = cellCount * 4;
-  const start = (self.y * width + self.x) * 4 + self.dir;
-  const distance = new Int32Array(stateCount).fill(-1);
-  const firstAction: (Action | null)[] = new Array(stateCount).fill(null);
-  const queue = new Int32Array(stateCount);
-  let head = 0;
-  let tail = 0;
-  queue[tail++] = start;
-  distance[start] = 0;
+  const cellOf = (x: number, y: number) => y * width + x;
+  const inBounds = (x: number, y: number) => x >= 0 && y >= 0 && x < width && y < height;
 
-  const occupied = new Set(liveEnemies.map((tank) => tank.y * width + tank.x));
-  const enemyAt = new Map(liveEnemies.map((tank) => [tank.y * width + tank.x, tank]));
-  const baseAt = new Map(liveBases.map((base) => [base.y * width + base.x, base]));
-  let bestShotAction: Action | null = null;
-  let bestScore = Number.POSITIVE_INFINITY;
-  let bestMoveScore = Number.POSITIVE_INFINITY;
-  let bestMoveAction: Action | null = null;
+  // ---------- Map access (robust against row/column-major layouts) ----------
+  const rowMajor = detectRowMajor(state);
+  const tileAt = (x: number, y: number): Tile | undefined => {
+    if (!inBounds(x, y)) return undefined;
+    return rowMajor ? map[y]?.[x] : map[x]?.[y];
+  };
+  const isSolid = (tile: Tile | undefined) =>
+    tile === undefined || tile === 'brick' || tile === 'steel' || tile === 'base';
 
-  while (head < tail) {
-    const current = queue[head++];
-    const dir = current % 4;
-    const cell = Math.floor(current / 4);
-    const x = cell % width;
-    const y = Math.floor(cell / width);
-    const steps = distance[current];
-    const first = firstAction[current];
+  const tankAt = new Map<number, Tank>();
+  for (const tank of others) tankAt.set(cellOf(tank.x, tank.y), tank);
+  const enemyBaseAt = new Map<number, Headquarters>();
+  for (const base of enemyBases) enemyBaseAt.set(cellOf(base.x, base.y), base);
 
-    // Prefer a short route to a clear firing lane, with a small bias for weak tanks.
-    for (let rayX = x + dx[dir], rayY = y + dy[dir];
-      rayX >= 0 && rayX < width && rayY >= 0 && rayY < height;
-      rayX += dx[dir], rayY += dy[dir]) {
-      const rayCell = rayY * width + rayX;
-      const targetTank = enemyAt.get(rayCell);
-      if (targetTank) {
-        const score = steps * 2 + targetTank.hp * 0.6 +
-          Math.abs(targetTank.x - self.x) + Math.abs(targetTank.y - self.y) * 0.08;
-        if (score < bestScore) {
-          bestScore = score;
-          bestShotAction = first ?? { type: 'shoot' };
-        }
-        break;
-      }
-      const targetBase = baseAt.get(rayCell);
-      if (targetBase) {
-        const score = steps * 2 + 5 +
-          Math.abs(targetBase.x - self.x) + Math.abs(targetBase.y - self.y) * 0.08;
-        if (score < bestScore) {
-          bestScore = score;
-          bestShotAction = first ?? { type: 'shoot' };
-        }
-        break;
-      }
-      const tile = map[rayY]?.[rayX];
-      if (tile === 'brick' || tile === 'steel' || tile === 'base') break;
+  // Never break bricks that shield our own HQ.
+  const protectsOwnBase = (x: number, y: number) =>
+    !!ownBase && Math.max(Math.abs(x - ownBase.x), Math.abs(y - ownBase.y)) <= 1;
+
+  /** True if a shot from (sx, sy) heading `dir` reaches (tx, ty) unobstructed. */
+  const lineClear = (sx: number, sy: number, dir: number, tx: number, ty: number, ignoreId: number) => {
+    let x = sx + DX[dir];
+    let y = sy + DY[dir];
+    while (inBounds(x, y)) {
+      if (x === tx && y === ty) return true;
+      if (isSolid(tileAt(x, y))) return false;
+      const tank = tankAt.get(cellOf(x, y));
+      if (tank && tank.id !== ignoreId) return false;
+      x += DX[dir];
+      y += DY[dir];
     }
+    return false;
+  };
 
-    // Remember the best reachable position toward any opponent as a fallback.
-    if (liveEnemies.length > 0) {
-      for (const tank of liveEnemies) {
-        const manhattan = Math.abs(tank.x - x) + Math.abs(tank.y - y);
-        const score = manhattan * 3 + steps + (steps === 0 ? 0 : 0.01);
-        if (score < bestMoveScore && first) {
-          bestMoveScore = score;
-          bestMoveAction = first;
-        }
-      }
-    } else if (liveBases.length > 0) {
-      for (const base of liveBases) {
-        const score = (Math.abs(base.x - x) + Math.abs(base.y - y)) * 3 + steps;
-        if (score < bestMoveScore && first) {
-          bestMoveScore = score;
-          bestMoveAction = first;
-        }
-      }
+  /** Enemies that face (x, y) and can hit it this turn (binary: range does not matter). */
+  const facingThreats = (x: number, y: number) =>
+    enemies.filter((tank) => lineClear(tank.x, tank.y, tank.dir, x, y, tank.id));
+
+  const directionTo = (fromX: number, fromY: number, toX: number, toY: number): number => {
+    if (toX === fromX) return toY < fromY ? 0 : 2;
+    return toX > fromX ? 1 : 3;
+  };
+
+  const turnTowards = (dir: number): Action => {
+    if (dir === self.dir) return { type: 'shoot' };
+    if (!ALLOW_REVERSE_TURN && dir === (self.dir + 2) % 4) {
+      return { type: 'turn', direction: directions[(self.dir + 1) % 4] };
     }
+    return { type: 'turn', direction: directions[dir] };
+  };
 
-    const nextStates = [
-      { state: cell * 4 + ((dir + 1) % 4), action: { type: 'turn', direction: directions[(dir + 1) % 4] } as Action },
-      { state: cell * 4 + ((dir + 3) % 4), action: { type: 'turn', direction: directions[(dir + 3) % 4] } as Action },
-    ];
-    const nextX = x + dx[dir];
-    const nextY = y + dy[dir];
-    const nextTile = map[nextY]?.[nextX];
-    const nextCell = nextY * width + nextX;
-    if (
-      nextX >= 0 && nextX < width && nextY >= 0 && nextY < height &&
-      nextTile !== 'brick' && nextTile !== 'steel' && nextTile !== 'base' &&
-      !occupied.has(nextCell)
-    ) {
-      nextStates.push({ state: nextCell * 4 + dir, action: { type: 'move' } });
-    }
-
-    for (const next of nextStates) {
-      if (distance[next.state] !== -1) continue;
-      distance[next.state] = steps + 1;
-      firstAction[next.state] = first ?? next.action;
-      queue[tail++] = next.state;
+  // ---------- Danger map: how exposed every cell is (#6) ----------
+  const hpFactor = self.hp <= 1 ? 2 : self.hp === 2 ? 1.3 : 1;
+  const danger = new Float64Array(cellCount);
+  for (const tank of enemies) {
+    for (let dir = 0; dir < 4; dir++) {
+      const reverse = dir === (tank.dir + 2) % 4;
+      const weight = dir === tank.dir
+        ? DANGER_FACING
+        : reverse && !ALLOW_REVERSE_TURN ? DANGER_TWO_TURNS : DANGER_ONE_TURN;
+      let x = tank.x + DX[dir];
+      let y = tank.y + DY[dir];
+      while (inBounds(x, y) && !isSolid(tileAt(x, y))) {
+        const blocker = tankAt.get(cellOf(x, y));
+        danger[cellOf(x, y)] += weight * hpFactor;
+        if (blocker) break;
+        x += DX[dir];
+        y += DY[dir];
+      }
     }
   }
 
-  return bestShotAction ?? bestMoveAction ?? { type: 'wait' };
+  // ---------- Movement prediction (#8) ----------
+  const predicted = (tank: Tank) => {
+    if (tank.lastAction !== 'move') return { x: tank.x, y: tank.y };
+    const nx = tank.x + DX[tank.dir];
+    const ny = tank.y + DY[tank.dir];
+    if (!inBounds(nx, ny) || isSolid(tileAt(nx, ny)) || tankAt.has(cellOf(nx, ny))) {
+      return { x: tank.x, y: tank.y };
+    }
+    return { x: nx, y: ny };
+  };
+  const onMyLine = (x: number, y: number) =>
+    self.dir % 2 === 0
+      ? x === self.x && (y - self.y) * DY[self.dir] > 0
+      : y === self.y && (x - self.x) * DX[self.dir] > 0;
+
+  // ---------- Sensors ----------
+  const shot = state.sensors.shot;
+  const shotTank = shot.kind === 'tank' ? enemies.find((tank) => tank.id === shot.id) : undefined;
+  const shotEnemyBase = shot.kind === 'base' && (!ownBase || shot.id !== ownBase.id) &&
+    enemyBases.some((base) => base.id === shot.id);
+  const shotTankLeaving = (() => {
+    if (!shotTank) return false;
+    const next = predicted(shotTank);
+    return (next.x !== shotTank.x || next.y !== shotTank.y) && !onMyLine(next.x, next.y);
+  })();
+
+  const ahead = state.sensors.ahead;
+  const aheadFree = ahead.canMove && inBounds(ahead.x, ahead.y) && !tankAt.has(cellOf(ahead.x, ahead.y));
+  const aheadSafe = aheadFree && facingThreats(ahead.x, ahead.y).length === 0;
+
+  // ---------- 1. Under fire: duel or dodge (#1, #2) ----------
+  const threats = facingThreats(self.x, self.y);
+  if (threats.length > 0) {
+    const canReturnFire = shotTank !== undefined && threats.some((tank) => tank.id === shotTank.id);
+    if (canReturnFire && shotTank) {
+      const lethal = shotTank.hp <= 1;
+      const stronger = threats.length === 1 && self.hp > shotTank.hp;
+      if (lethal || stronger || !aheadSafe) return { type: 'shoot' };
+      return { type: 'move' };
+    }
+    if (aheadSafe) return { type: 'move' };
+    // No way out this turn: deal damage if we can, otherwise prepare.
+    if (shotEnemyBase || (shotTank && !shotTankLeaving)) return { type: 'shoot' };
+
+    const shooter = threats.reduce((a, b) => (a.hp <= b.hp ? a : b));
+    const faceShooter = directionTo(self.x, self.y, shooter.x, shooter.y);
+    if (threats.length === 1 && shooter.hp < self.hp) return turnTowards(faceShooter);
+    // Turn towards a free, safe neighbour so we can step out next turn.
+    for (const offset of [1, 3, 2]) {
+      const dir = (self.dir + offset) % 4;
+      if (offset === 2 && !ALLOW_REVERSE_TURN) continue;
+      const nx = self.x + DX[dir];
+      const ny = self.y + DY[dir];
+      if (!inBounds(nx, ny) || isSolid(tileAt(nx, ny)) || tankAt.has(cellOf(nx, ny))) continue;
+      if (facingThreats(nx, ny).length === 0) return { type: 'turn', direction: directions[dir] };
+    }
+    return turnTowards(faceShooter);
+  }
+
+  // ---------- 2. Free shots ----------
+  if (shotEnemyBase) return { type: 'shoot' };
+  if (shotTank && !shotTankLeaving) return { type: 'shoot' };
+  // Lead the shot: an enemy that is about to drive into our line (#8).
+  for (const tank of enemies) {
+    const next = predicted(tank);
+    if ((next.x !== tank.x || next.y !== tank.y) && onMyLine(next.x, next.y) &&
+        lineClear(self.x, self.y, self.dir, next.x, next.y, tank.id)) {
+      return { type: 'shoot' };
+    }
+  }
+
+  // ---------- 3. Planner: Dijkstra over (cell, heading) ----------
+  const stateCount = cellCount * 4;
+  const cost = new Float64Array(stateCount).fill(Number.POSITIVE_INFINITY);
+  const first = new Int8Array(stateCount).fill(-1);
+  const done = new Uint8Array(stateCount);
+  const heap = new MinHeap();
+  const start = cellOf(self.x, self.y) * 4 + self.dir;
+  cost[start] = 0;
+  heap.push(0, start);
+
+  const objectives: { x: number; y: number }[] = enemyBases.length > 0 ? enemyBases : enemies;
+  const aggression = enemies.length <= 1 || tick >= 250 ? 2 : tick >= PATIENCE_TICKS ? 1 : 0.5;
+  const distToObjective = (x: number, y: number) => {
+    let best = Number.POSITIVE_INFINITY;
+    for (const o of objectives) best = Math.min(best, Math.abs(o.x - x) + Math.abs(o.y - y));
+    return Number.isFinite(best) ? best : 0;
+  };
+
+  const tankScore = (target: Tank, x: number, y: number) => {
+    let score = 2 + target.hp * 1.5;
+    if (target.hp <= 1) score -= 2; // finish off weak tanks (#7)
+    if (lineClear(target.x, target.y, target.dir, x, y, target.id)) score += 5; // he fires first (#5)
+    else if (target.dir % 2 !== directionTo(target.x, target.y, x, y) % 2) score -= 1; // he must turn
+    if (tick < PATIENCE_TICKS && enemies.length >= 3 && target.hp >= 3) score += 4; // let others trade (#7)
+    if (self.hp <= 1 && target.hp > 1) score += 3;
+    return score;
+  };
+
+  let bestScore = Number.POSITIVE_INFINITY;
+  let bestState = -1;
+  let bestIsTarget = false;
+
+  const relax = (next: number, nextCost: number, firstCode: number) => {
+    if (nextCost < cost[next]) {
+      cost[next] = nextCost;
+      first[next] = firstCode;
+      heap.push(nextCost, next);
+    }
+  };
+
+  while (heap.size > 0) {
+    const current = heap.pop();
+    if (done[current]) continue;
+    done[current] = 1;
+    const c = cost[current];
+    if (c >= bestScore) break; // nothing cheaper can follow
+    const dir = current % 4;
+    const cell = (current - dir) / 4;
+    const x = cell % width;
+    const y = (cell - x) / width;
+    const isStart = current === start;
+
+    // Targets along the current line of fire (#3, #4).
+    let bricks = 0;
+    for (let rx = x + DX[dir], ry = y + DY[dir]; inBounds(rx, ry); rx += DX[dir], ry += DY[dir]) {
+      const rayCell = cellOf(rx, ry);
+      const tank = bricks === 0 ? tankAt.get(rayCell) : undefined;
+      if (tank) {
+        if (!enemies.includes(tank) || (isStart && tank === shotTank && shotTankLeaving)) break;
+        const score = c + tankScore(tank, x, y);
+        if (score < bestScore) { bestScore = score; bestState = current; bestIsTarget = true; }
+        break;
+      }
+      if (enemyBaseAt.has(rayCell)) {
+        const score = c + BASE_TARGET_SCORE + bricks * BRICK_SHOT_COST;
+        if (score < bestScore) { bestScore = score; bestState = current; bestIsTarget = true; }
+        break;
+      }
+      const tile = tileAt(rx, ry);
+      if (tile === 'brick' && bricks < 2 && !protectsOwnBase(rx, ry)) { bricks++; continue; }
+      if (isSolid(tile) || tankAt.has(rayCell)) break;
+    }
+
+    // Holding position: good spot near the objective, out of firing lines (#7).
+    const holdScore = c + 8 + aggression * distToObjective(x, y) + danger[cell] * 2;
+    if (holdScore < bestScore) { bestScore = holdScore; bestState = current; bestIsTarget = false; }
+
+    // Expand: turns.
+    for (let offset = 1; offset < 4; offset++) {
+      if (offset === 2 && !ALLOW_REVERSE_TURN) continue;
+      const nd = (dir + offset) % 4;
+      relax(cell * 4 + nd, c + 1 + danger[cell], isStart ? nd : first[current]);
+    }
+    // Expand: move forward, or shoot a brick and move through (#3).
+    const nx = x + DX[dir];
+    const ny = y + DY[dir];
+    if (!inBounds(nx, ny)) continue;
+    const nextCell = cellOf(nx, ny);
+    if (tankAt.has(nextCell)) continue;
+    const tile = tileAt(nx, ny);
+    if (!isSolid(tile)) {
+      relax(nextCell * 4 + dir, c + 1 + danger[nextCell], isStart ? ACT_MOVE : first[current]);
+    } else if (tile === 'brick' && !protectsOwnBase(nx, ny)) {
+      relax(nextCell * 4 + dir, c + 2 + danger[cell] + danger[nextCell], isStart ? ACT_SHOOT : first[current]);
+    }
+  }
+
+  let action: Action = { type: 'wait' };
+  if (bestState === start) {
+    action = bestIsTarget ? { type: 'shoot' } : { type: 'wait' };
+  } else if (bestState >= 0) {
+    const code = first[bestState];
+    if (code >= 0 && code < 4) action = { type: 'turn', direction: directions[code] };
+    else if (code === ACT_MOVE) action = { type: 'move' };
+    else if (code === ACT_SHOOT) action = { type: 'shoot' };
+  }
+
+  // Never shoot our own HQ, never drive into a wall.
+  if (action.type === 'shoot' && shot.kind === 'base' && ownBase && shot.id === ownBase.id) action = { type: 'wait' };
+  if (action.type === 'move' && !ahead.canMove) action = { type: 'wait' };
+
+  memory.lastTick = tick;
+  return action;
+}
+
+/** Works out whether map is indexed map[y][x] (default) or map[x][y]. */
+function detectRowMajor(state: StrategyState): boolean {
+  const { map, width, height, memory } = state;
+  if (typeof memory.rowMajor === 'boolean') return memory.rowMajor;
+  if (width !== height) {
+    if (map.length === height && (map[0]?.length ?? 0) === width) return true;
+    if (map.length === width && (map[0]?.length ?? 0) === height) return false;
+  }
+  const ahead = state.sensors.ahead;
+  if (ahead.x >= 0 && ahead.y >= 0 && ahead.x < width && ahead.y < height) {
+    const byRow = map[ahead.y]?.[ahead.x];
+    const byColumn = map[ahead.x]?.[ahead.y];
+    if (byRow !== byColumn) {
+      if (byRow === ahead.terrain) { memory.rowMajor = true; return true; }
+      if (byColumn === ahead.terrain) { memory.rowMajor = false; return false; }
+    }
+  }
+  return true;
+}
+
+/** Minimal binary heap keyed by cost. */
+class MinHeap {
+  private keys: number[] = [];
+  private values: number[] = [];
+  get size() { return this.keys.length; }
+  push(key: number, value: number) {
+    const keys = this.keys;
+    const values = this.values;
+    let i = keys.length;
+    keys.push(key);
+    values.push(value);
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (keys[parent] <= key) break;
+      keys[i] = keys[parent];
+      values[i] = values[parent];
+      i = parent;
+    }
+    keys[i] = key;
+    values[i] = value;
+  }
+  pop(): number {
+    const keys = this.keys;
+    const values = this.values;
+    const top = values[0];
+    const lastKey = keys.pop() as number;
+    const lastValue = values.pop() as number;
+    const n = keys.length;
+    if (n > 0) {
+      let i = 0;
+      while (true) {
+        const left = 2 * i + 1;
+        if (left >= n) break;
+        const right = left + 1;
+        const child = right < n && keys[right] < keys[left] ? right : left;
+        if (keys[child] >= lastKey) break;
+        keys[i] = keys[child];
+        values[i] = values[child];
+        i = child;
+      }
+      keys[i] = lastKey;
+      values[i] = lastValue;
+    }
+    return top;
+  }
 }
