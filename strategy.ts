@@ -5,6 +5,59 @@ export function strategy(state: StrategyState): Action {
   const liveEnemies = enemies.filter((tank) => tank.alive && tank.id !== self.id);
   const liveBases = enemyBases.filter((base) => base.active && base.hp > 0);
 
+  const dx = [0, 1, 0, -1];
+  const dy = [-1, 0, 1, 0];
+  const directions = state.directions;
+
+  // Find opponents whose current facing gives them an unobstructed shot at a cell.
+  const incomingThreatsAt = (x: number, y: number): Map<number, number> => {
+    const threats = new Map<number, number>();
+    for (const tank of liveEnemies) {
+      const stepX = dx[tank.dir];
+      const stepY = dy[tank.dir];
+      const distance = stepX !== 0
+        ? (y === tank.y && (x - tank.x) * stepX > 0 ? Math.abs(x - tank.x) : 0)
+        : (x === tank.x && (y - tank.y) * stepY > 0 ? Math.abs(y - tank.y) : 0);
+      if (distance === 0) continue;
+
+      let blocked = false;
+      for (let step = 1; step < distance; step++) {
+        const rayX = tank.x + stepX * step;
+        const rayY = tank.y + stepY * step;
+        const tile = map[rayY]?.[rayX];
+        if (tile === 'brick' || tile === 'steel' || tile === 'base') {
+          blocked = true;
+          break;
+        }
+        if (liveEnemies.some((other) => other.id !== tank.id && other.x === rayX && other.y === rayY) ||
+            state.players.some((other) => other.alive && other.id !== tank.id && other.id !== self.id &&
+              other.x === rayX && other.y === rayY)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) threats.set(tank.id, 1 / distance);
+    }
+    return threats;
+  };
+
+  const currentThreats = incomingThreatsAt(self.x, self.y);
+  const currentRisk = [...currentThreats.values()].reduce((sum, risk) => sum + risk, 0);
+  const shotTank = state.sensors.shot.kind === 'tank'
+    ? liveEnemies.find((tank) => tank.id === state.sensors.shot.id)
+    : undefined;
+
+  // If a lethal countershot cannot end the threat, step out of incoming fire first.
+  const countershotEliminatesThreat = shotTank !== undefined && shotTank.hp <= 1 &&
+    currentThreats.has(shotTank.id);
+  const aheadCell = state.sensors.ahead;
+  const aheadRisk = aheadCell.canMove
+    ? [...incomingThreatsAt(aheadCell.x, aheadCell.y).values()].reduce((sum, risk) => sum + risk, 0)
+    : currentRisk;
+  if (currentRisk > 0 && !countershotEliminatesThreat && aheadRisk < currentRisk) {
+    return { type: 'move' };
+  }
+
   // Take a guaranteed shot now; each tank needs three hits, so keep pressure on.
   if (
     state.sensors.shot.kind === 'tank' ||
@@ -14,9 +67,6 @@ export function strategy(state: StrategyState): Action {
     return { type: 'shoot' };
   }
 
-  const dx = [0, 1, 0, -1];
-  const dy = [-1, 0, 1, 0];
-  const directions = state.directions;
   const cellCount = width * height;
   const stateCount = cellCount * 4;
   const start = (self.y * width + self.x) * 4 + self.dir;
