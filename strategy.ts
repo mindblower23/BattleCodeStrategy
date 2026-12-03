@@ -55,7 +55,32 @@ function shotEndangersOwnBase(state: StrategyState): boolean {
     return true;
   }
   // A shot whose path passes over our HQ's position is never acceptable.
-  return shot.path.some((p) => p.x === base.x && p.y === base.y);
+  if (shot.path.some((p) => p.x === base.x && p.y === base.y)) return true;
+  return facingOwnBase(state);
+}
+
+/**
+ * Independent of the shot sensor: is our HQ somewhere in our firing direction,
+ * with nothing but open ground or bricks in between? Then we never shoot that way,
+ * because every brick we break there opens our own HQ.
+ */
+function facingOwnBase(state: StrategyState): boolean {
+  const { self, base, width, height } = state;
+  if (!base) return false;
+  const dir = self.dir;
+  const inLine = dir % 2 === 0
+    ? base.x === self.x && (base.y - self.y) * DY[dir] > 0
+    : base.y === self.y && (base.x - self.x) * DX[dir] > 0;
+  if (!inLine) return false;
+  const tanks = state.players.filter((t) => t.alive && t.id !== self.id);
+  for (let x = self.x + DX[dir], y = self.y + DY[dir];
+    x >= 0 && y >= 0 && x < width && y < height; x += DX[dir], y += DY[dir]) {
+    if (x === base.x && y === base.y) return true;
+    if (tanks.some((t) => t.x === x && t.y === y)) return false; // a tank absorbs the shot
+    const tile = state.map[y]?.[x];
+    if (tile === 'steel') return false; // steel stops the shot for good
+  }
+  return false;
 }
 
 /** Simple, safe fallback in case the main logic ever throws. */
