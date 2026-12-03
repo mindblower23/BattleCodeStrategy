@@ -25,6 +25,11 @@ const ACT_MOVE = 4;
 const ACT_SHOOT = 5;
 
 export function strategy(state: StrategyState): Action {
+  // Opening move: fire once, unless that shot would hit our own HQ or its bricks.
+  if (state.memory.openingShot !== true) {
+    state.memory.openingShot = true;
+    if (!shotEndangersOwnBase(state)) return { type: 'shoot' };
+  }
   let action: Action;
   try {
     action = decide(state);
