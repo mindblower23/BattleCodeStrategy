@@ -25,11 +25,32 @@ const ACT_MOVE = 4;
 const ACT_SHOOT = 5;
 
 export function strategy(state: StrategyState): Action {
+  let action: Action;
   try {
-    return decide(state);
+    action = decide(state);
   } catch {
-    return emergency(state);
+    action = emergency(state);
   }
+  // Hard rule: never fire at our own HQ or at bricks that shield it.
+  if (action.type === 'shoot' && shotEndangersOwnBase(state)) return { type: 'wait' };
+  return action;
+}
+
+/** Radius (Chebyshev) around our HQ in which we never break bricks. */
+const OWN_BASE_SHIELD_RADIUS = 3;
+
+function shotEndangersOwnBase(state: StrategyState): boolean {
+  const base = state.base;
+  if (!base) return false;
+  const shot = state.sensors.shot;
+  if (shot.x === base.x && shot.y === base.y) return true;
+  if (shot.kind === 'base' && shot.id === base.id) return true;
+  if (shot.kind === 'brick' &&
+      Math.max(Math.abs(shot.x - base.x), Math.abs(shot.y - base.y)) <= OWN_BASE_SHIELD_RADIUS) {
+    return true;
+  }
+  // A shot whose path passes over our HQ's position is never acceptable.
+  return shot.path.some((p) => p.x === base.x && p.y === base.y);
 }
 
 /** Simple, safe fallback in case the main logic ever throws. */
@@ -51,7 +72,8 @@ function decide(state: StrategyState): Action {
   const others = state.players.filter((tank) => tank.alive && tank.id !== self.id);
   for (const tank of enemies) if (!others.some((o) => o.id === tank.id)) others.push(tank);
   const enemyBases = state.enemyBases.filter(
-    (base) => base.active && base.hp > 0 && (!ownBase || base.id !== ownBase.id),
+    (base) => base.active && base.hp > 0 &&
+      (!ownBase || (base.id !== ownBase.id && (base.x !== ownBase.x || base.y !== ownBase.y))),
   );
 
   const cellCount = width * height;
@@ -74,7 +96,7 @@ function decide(state: StrategyState): Action {
 
   // Never break bricks that shield our own HQ.
   const protectsOwnBase = (x: number, y: number) =>
-    !!ownBase && Math.max(Math.abs(x - ownBase.x), Math.abs(y - ownBase.y)) <= 1;
+    !!ownBase && Math.max(Math.abs(x - ownBase.x), Math.abs(y - ownBase.y)) <= OWN_BASE_SHIELD_RADIUS;
 
   /** True if a shot from (sx, sy) heading `dir` reaches (tx, ty) unobstructed. */
   const lineClear = (sx: number, sy: number, dir: number, tx: number, ty: number, ignoreId: number) => {
@@ -126,6 +148,34 @@ function decide(state: StrategyState): Action {
         x += DX[dir];
         y += DY[dir];
       }
+    }
+  }
+
+  // ---------- HQ defence ----------
+  // Enemies that line up with our HQ (through at most two bricks) or come close to it.
+  const shieldCells = new Set<number>();
+  const baseAttackers = new Set<number>();
+  if (ownBase) {
+    for (const tank of enemies) {
+      const near = Math.abs(tank.x - ownBase.x) + Math.abs(tank.y - ownBase.y) <= 6;
+      let aligned = false;
+      if (tank.x === ownBase.x || tank.y === ownBase.y) {
+        const dir = directionTo(tank.x, tank.y, ownBase.x, ownBase.y);
+        const lane: number[] = [];
+        let bricks = 0;
+        let x = tank.x + DX[dir];
+        let y = tank.y + DY[dir];
+        while (inBounds(x, y)) {
+          if (x === ownBase.x && y === ownBase.y) { aligned = true; break; }
+          const tile = tileAt(x, y);
+          if (tile === 'steel' || tile === 'base' || tankAt.has(cellOf(x, y))) break;
+          if (tile === 'brick') { if (++bricks > 2) break; } else lane.push(cellOf(x, y));
+          x += DX[dir];
+          y += DY[dir];
+        }
+        if (aligned) for (const cell of lane) shieldCells.add(cell);
+      }
+      if (near || aligned) baseAttackers.add(tank.id);
     }
   }
 
@@ -210,8 +260,12 @@ function decide(state: StrategyState): Action {
   cost[start] = 0;
   heap.push(0, start);
 
-  const objectives: { x: number; y: number }[] = enemyBases.length > 0 ? enemyBases : enemies;
-  const aggression = enemies.length <= 1 || tick >= 250 ? 2 : tick >= PATIENCE_TICKS ? 1 : 0.5;
+  // Defend home while the HQ is under pressure and during the opening rush.
+  const defending = !!ownBase && (baseAttackers.size > 0 || tick < PATIENCE_TICKS) && enemies.length > 1;
+  const objectives: { x: number; y: number }[] = defending && ownBase
+    ? [ownBase]
+    : enemyBases.length > 0 ? enemyBases : enemies;
+  const aggression = defending ? 1 : enemies.length <= 1 || tick >= 250 ? 2 : 1;
   const distToObjective = (x: number, y: number) => {
     let best = Number.POSITIVE_INFINITY;
     for (const o of objectives) best = Math.min(best, Math.abs(o.x - x) + Math.abs(o.y - y));
@@ -225,7 +279,8 @@ function decide(state: StrategyState): Action {
     else if (target.dir % 2 !== directionTo(target.x, target.y, x, y) % 2) score -= 1; // he must turn
     if (tick < PATIENCE_TICKS && enemies.length >= 3 && target.hp >= 3) score += 4; // let others trade (#7)
     if (self.hp <= 1 && target.hp > 1) score += 3;
-    return score;
+    if (baseAttackers.has(target.id)) score -= 6; // HQ defence comes first
+    return Math.max(0, score);
   };
 
   let bestScore = Number.POSITIVE_INFINITY;
@@ -274,7 +329,10 @@ function decide(state: StrategyState): Action {
     }
 
     // Holding position: good spot near the objective, out of firing lines (#7).
-    const holdScore = c + 8 + aggression * distToObjective(x, y) + danger[cell] * 2;
+    // Standing in an attacker's lane to our HQ blocks the shot: we have 3 HP, the HQ only 1.
+    const holdScore = shieldCells.has(cell)
+      ? c + 2
+      : c + 8 + aggression * distToObjective(x, y) + danger[cell] * 2;
     if (holdScore < bestScore) { bestScore = holdScore; bestState = current; bestIsTarget = false; }
 
     // Expand: turns.
